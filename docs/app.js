@@ -534,7 +534,7 @@
     const { data } = await sb.auth.getSession();
     if (!data.session) return null;
     const profile = must(await sb.from('profiles')
-      .select('id, username, name, role, rank_id, department_id, active, must_change_password, department:departments!profiles_department_id_fkey(name), rank:ranks(id, name, seniority, is_manager)')
+      .select('id, username, name, role, rank_id, department_id, active, must_change_password, department:departments!profiles_department_id_fkey(name), rank:ranks!profiles_rank_id_fkey(id, name, seniority, is_manager)')
       .eq('id', data.session.user.id).maybeSingle());
     myManaged = [];
     ranks = [];
@@ -936,12 +936,12 @@
     // 待我核閱（所有週次）
     const myTurn = must(await sb.rpc('my_review_queue')).length;
 
-    const author = 'author:profiles!reports_user_id_fkey!inner(name, role, department_id, rank:ranks(name, seniority))';
+    const author = 'author:profiles!reports_user_id_fkey!inner(name, role, department_id, rank:ranks!profiles_rank_id_fkey(name, seniority))';
     let rows = [];
     let summary = null;
     if (scopeIds.length && week) {
       // 看得到的人員（依職級，由資料庫 RLS 決定）
-      const people = must(await sb.from('profiles').select('id, name, role, department_id, rank:ranks(name, seniority)')
+      const people = must(await sb.from('profiles').select('id, name, role, department_id, rank:ranks!profiles_rank_id_fkey(name, seniority)')
         .eq('active', true).eq('role', 'user').neq('id', me.id).in('department_id', scopeIds));
       const reports = must(await sb.from('reports')
         .select('id, user_id, week_start, status, submitted_at, reviewed_at, reviewer_name, work_summary, daily_work').eq('week_start', week));
@@ -1078,7 +1078,7 @@
     const week = weekStartOf(query.get('week') || '') || currentWeekStart();
     const status = ['pending', 'reviewed'].includes(query.get('status')) ? query.get('status') : '';
     let reports = scopeIds.length ? await fetchAll(() => sb.from('reports')
-      .select('*, author:profiles!reports_user_id_fkey!inner(name, role, department_id, rank:ranks(name, seniority))')
+      .select('*, author:profiles!reports_user_id_fkey!inner(name, role, department_id, rank:ranks!profiles_rank_id_fkey(name, seniority))')
       .eq('week_start', week).eq('status', 'submitted').neq('user_id', me.id)
       .in('author.department_id', scopeIds).order('id')) : [];
     const states = await reviewStates(reports.map((r) => r.id));
@@ -1123,7 +1123,7 @@
     let people = [];
     let reports = [];
     if (scopeIds.length) {
-      people = must(await sb.from('profiles').select('id, name, role, department_id, created_at, rank:ranks(name, seniority)')
+      people = must(await sb.from('profiles').select('id, name, role, department_id, created_at, rank:ranks!profiles_rank_id_fkey(name, seniority)')
         .eq('active', true).eq('role', 'user').neq('id', me.id).in('department_id', scopeIds));
       reports = await fetchAll(() => sb.from('reports').select('id, user_id, week_start, status, submitted_at, reviewed_at')
         .eq('status', 'submitted').gte('week_start', from).lte('week_start', to).order('id'));
@@ -1417,7 +1417,7 @@
     if (!isAdmin()) return forbidden();
     const [departments, profiles, managed] = await Promise.all([
       sb.from('departments').select('id, name').order('name'),
-      sb.from('profiles').select('id, name, role, department_id, active, rank:ranks(name, seniority, is_manager)'),
+      sb.from('profiles').select('id, name, role, department_id, active, rank:ranks!profiles_rank_id_fkey(name, seniority, is_manager)'),
       sb.from('manager_departments').select('user_id, department_id'),
     ]).then((rs) => rs.map(must));
     // 具主管權限的人員：所屬部門或額外可查閱部門為該部門，且職級有主管權限
@@ -1472,7 +1472,7 @@
     const dept = Number(query.get('dept')) || 0;
     const [departments, profiles, managed, levels] = await Promise.all([
       sb.from('departments').select('id, name').order('name'),
-      sb.from('profiles').select('id, username, name, role, department_id, active, rank:ranks(name, seniority)'),
+      sb.from('profiles').select('id, username, name, role, department_id, active, rank:ranks!profiles_rank_id_fkey(name, seniority)'),
       sb.from('manager_departments').select('user_id, department_id'),
       sb.from('review_levels').select('user_id, rank_id'),
     ]).then((rs) => rs.map(must));

@@ -383,9 +383,9 @@ async function handleSupabase(route) {
       throw e;
     }
   }
-  // 與 PostgREST 相同：profiles↔departments、reports↔profiles 都有兩條關聯，嵌入時必須指定外鍵
+  // 與 PostgREST 相同：profiles↔departments、reports↔profiles、profiles↔ranks（經 review_levels）都有兩條關聯，嵌入時必須指定外鍵
   const select = url.searchParams.get('select') || '';
-  if (/(^|[^!\w])(departments|profiles)\(/.test(select)) {
+  if (/(^|[^!\w])(departments|profiles|ranks)\(/.test(select)) {
     return json(300, { code: 'PGRST201', message: 'Could not embed because more than one relationship was found' });
   }
   const rows = applyQuery(visible(m[2], uid), url.searchParams);
