@@ -614,3 +614,45 @@ test('逐級核閱：人員與職級異動、刪除職級、每人只能核閱�
   await assert.rejects(save(S, null, '2027-02-15', '沒有部門', true), /尚未設定所屬部門/);
   await sys('update profiles set department_id = $2 where id = $1', [S, dF]);
 });
+
+test('指定核閱層級：系統管理員設定某人週報由哪些職級核閱', async () => {
+  const id = async (u) => (await sys('select id from profiles where username = $1', [u]))[0].id;
+  const [S, G, M, V] = await Promise.all(['f_staff', 'f_dep', 'f_mgr', 'f_vp'].map(id));
+  const rk = async (n) => Number(await rankId(n));
+  const set = (uid, user, ranks) => as(uid, 'select public.admin_set_review_levels($1, $2)', [user, ranks]);
+  const levels = async (rep) => (await as(admin, 'select * from public.report_review_states($1)', [[rep]]))[0].levels.map((l) => `${l.rank_name}:${l.stamped ? l.user_name : '待核閱'}`);
+  const review = (uid, rep) => as(uid, "select public.review_report($1, 'review', '')", [rep]);
+
+  await assert.rejects(set(G, S, [await rk('經理')]), /沒有權限/);
+  await assert.rejects(set(admin, S, [await rk('專員')]), /必須是比該人員高的職級/);
+  await assert.rejects(set(admin, admin, [await rk('經理')]), /系統管理員不需要/);
+  assert.strictEqual((await as(G, 'select * from public.review_levels')).length, 0, '一般人員看不到別人的設定');
+
+  // 專員只需經理、協理核閱（跳過副理）
+  await set(admin, S, [await rk('經理'), await rk('協理')]);
+  assert.strictEqual((await as(S, 'select * from public.review_levels')).length, 2, '本人看得到自己的設定');
+  const rid = await save(S, null, '2027-03-01', '指定層級', true);
+  assert.deepStrictEqual(await levels(rid), ['經理:待核閱', '協理:待核閱']);
+  await assert.rejects(review(G, rid), /目前輪到「經理」核閱/);
+  assert.strictEqual((await as(G, 'select id from public.reports where id = $1', [rid])).length, 1, '副理仍看得到週報');
+  await review(M, rid);
+  await review(V, rid);
+  assert.strictEqual((await sys('select reviewed_at is not null as ok from reports where id = $1', [rid]))[0].ok, true);
+
+  // 進行中的週報改成只要經理 → 經理已核閱就自動完成
+  const rid2 = await save(S, null, '2027-03-08', '第二週', true);
+  await review(M, rid2);
+  await set(admin, S, [await rk('經理')]);
+  assert.deepStrictEqual(await sys('select reviewed_at is not null as ok, reviewer_name from reports where id = $1', [rid2]).then((r) => r[0]), { ok: true, reviewer_name: '經理丙' });
+
+  // 職級調整後不再高於本人的指定層級自動移除；全部移除即回到預設
+  await rpcUser(admin, { id: S, username: 'f_staff', name: '專員丙', role: 'user', rank: '協理', dept: (await sys('select department_id from profiles where id = $1', [S]))[0].department_id });
+  assert.strictEqual((await sys('select count(*)::int as n from review_levels where user_id = $1', [S]))[0].n, 0);
+  await rpcUser(admin, { id: S, username: 'f_staff', name: '專員丙', role: 'user', rank: '專員', dept: (await sys('select department_id from profiles where id = $1', [S]))[0].department_id });
+
+  // 清除（空陣列）＝預設
+  await set(admin, S, [await rk('經理')]);
+  await set(admin, S, []);
+  const rid3 = await save(S, null, '2027-03-15', '第三週', true);
+  assert.deepStrictEqual(await levels(rid3), ['副理:待核閱', '經理:待核閱', '協理:待核閱']);
+});

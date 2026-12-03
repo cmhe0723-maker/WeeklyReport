@@ -53,6 +53,7 @@ const db = {
   ],
   manager_departments: [],
   report_stamps: [],
+  review_levels: [],
   reports: [
     {
       id: 1, user_id: U.amy, week_start: LAST_WEEK, work_summary: '', customer_visits: '採購王課長',
@@ -94,7 +95,9 @@ function canReviewDept(uid, dept) {
 // 逐級核閱（與 schema.sql 的 review_chain / review_state 相同）
 function reviewChain(author) {
   const seen = new Map();
+  const only = db.review_levels.filter((l) => l.user_id === author).map((l) => l.rank_id);
   db.profiles.filter((v) => v.active && v.role === 'user' && userCanView(v.id, author)).forEach((v) => { const r = rankOf(v.rank_id); seen.set(r.id, r); });
+  if (only.length) [...seen.keys()].forEach((k) => { if (!only.includes(k)) seen.delete(k); });
   return [...seen.values()].sort((a, b) => a.seniority - b.seniority);
 }
 function reviewState(rid) {
@@ -131,6 +134,7 @@ function visible(table, uid) {
   switch (table) {
     case 'departments': return ok ? db.departments : [];
     case 'ranks': return ok ? db.ranks : [];
+    case 'review_levels': return ok ? db.review_levels.filter((l) => me.role === 'admin' || l.user_id === uid) : [];
     case 'profiles': return db.profiles.filter((p) => p.id === uid || canViewUser(uid, p.id))
       .map((p) => ({ ...p, department: deptOf(p.department_id), rank: rankOf(p.rank_id) }));
     case 'manager_departments': return db.manager_departments.filter((m) => (m.user_id === uid && ok) || (ok && me.role === 'admin'));
@@ -245,6 +249,10 @@ function rpc(fn, args, uid) {
     }
     case 'change_my_password': me.must_change_password = false; return null;
     case 'admin_save_user': return args.p_id || '00000000-0000-4000-8000-0000000000ff';
+    case 'admin_set_review_levels':
+      if (!isAdminUser(uid)) throw new RpcError('沒有權限。');
+      db.review_levels = db.review_levels.filter((l) => l.user_id !== args.p_user_id).concat((args.p_rank_ids || []).map((r) => ({ user_id: args.p_user_id, rank_id: r })));
+      return null;
     case 'admin_save_department': return 9;
     case 'review_reports': {
       let n = 0;
@@ -1016,6 +1024,45 @@ test('逐級核閱：副理 → 經理依序蓋章，作者在核閱後不能編
   await adm.waitForSelector('.alert-success');
   assert.deepStrictEqual(await levelsText(adm), ['副理待核閱', '經理待核閱']);
   for (const p of [boss, dep, amy, adm]) await p.context().close();
+});
+
+test('指定核閱層級：系統管理員設定專員只由經理核閱', async () => {
+  const rid = db.reports.find((r) => r.user_id === U.amy && r.week_start === addDaysStr(LAST_WEEK, -7)).id;
+  const adm = await login('admin');
+  await adm.waitForSelector('.stats');
+  await adm.goto(base + `#/admin/users/${U.amy}`);
+  await adm.waitForSelector('input[name=level_mode]');
+  assert.strictEqual(await adm.isChecked('input[name=level_mode][value=default]'), true);
+  assert.strictEqual(await adm.isVisible('input[name=levels][value="2"]'), false, '預設時不顯示職級');
+  await adm.check('input[name=level_mode][value=custom]');
+  assert.deepStrictEqual(await adm.$$eval('[data-levels] label', (l) => l.map((x) => x.textContent.trim())), ['副主任', '主任', '副理', '經理', '協理'], '只列出比專員高的職級');
+  await adm.click('form[data-form] button.btn-primary');
+  assert.match(await adm.textContent('[data-error]'), /請至少勾選一個核閱層級/);
+  await adm.check('input[name=levels][value="2"]');
+  await shot(adm, 'e-review-levels');
+  await adm.click('form[data-form] button.btn-primary');
+  await adm.waitForSelector('.alert-success');
+  assert.deepStrictEqual(rpcCalls.filter((c) => c.fn === 'admin_set_review_levels').at(-1).args, { p_user_id: U.amy, p_rank_ids: [2] });
+  assert.match(await adm.textContent('table'), /陳小明[\s\S]*?經理[\s\S]*?啟用/);
+
+  // 週報只剩經理一層；經理現在就可以核閱
+  await adm.goto(base + `#/reports/${rid}`);
+  await adm.waitForSelector('.signoff');
+  assert.deepStrictEqual(await adm.$$eval('.signoff-levels li', (li) => li.map((x) => x.textContent.replace(/\s+/g, ''))), ['經理待核閱']);
+  const boss = await login('boss');
+  await boss.waitForSelector('.stats');
+  await boss.goto(base + `#/reports/${rid}`);
+  await boss.waitForSelector('[data-review] button[value=review]');
+
+  // 改回預設
+  await adm.goto(base + `#/admin/users/${U.amy}`);
+  await adm.waitForSelector('input[name=level_mode]');
+  assert.strictEqual(await adm.isChecked('input[name=levels][value="2"]'), true);
+  await adm.check('input[name=level_mode][value=default]');
+  await adm.click('form[data-form] button.btn-primary');
+  await adm.waitForSelector('.alert-success');
+  assert.deepStrictEqual(rpcCalls.filter((c) => c.fn === 'admin_set_review_levels').at(-1).args, { p_user_id: U.amy, p_rank_ids: [] });
+  for (const p of [adm, boss]) await p.context().close();
 });
 
 test('全程沒有 JavaScript 錯誤', () => {

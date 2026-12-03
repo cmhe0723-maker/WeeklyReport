@@ -202,6 +202,15 @@ drop index if exists public.report_stamps_admin_key;
 create unique index report_stamps_admin_key on public.report_stamps (report_id) where is_admin;
 create index if not exists report_stamps_report_idx on public.report_stamps (report_id, seniority);
 
+-- 指定某人週報的核閱層級（由系統管理員設定）。沒有資料＝預設：所有能查閱他的職級逐級核閱
+create table if not exists public.review_levels (
+  user_id uuid   not null references public.profiles (id) on delete cascade,
+  rank_id bigint not null references public.ranks (id) on delete cascade,
+  primary key (user_id, rank_id)
+);
+comment on table public.review_levels is '指定的週報核閱層級（沒有資料時，所有能查閱該人員的職級都要核閱）';
+create index if not exists review_levels_rank_id_idx on public.review_levels (rank_id);
+
 -- 週報內容變更時自動更新 updated_at
 create or replace function private.set_updated_at()
 returns trigger language plpgsql set search_path = '' as $$
@@ -337,6 +346,7 @@ alter table public.reports             enable row level security;
 alter table public.review_logs         enable row level security;
 alter table public.ranks               enable row level security;
 alter table public.report_stamps       enable row level security;
+alter table public.review_levels       enable row level security;
 
 drop policy if exists ranks_select on public.ranks;
 create policy ranks_select on public.ranks
@@ -344,6 +354,12 @@ create policy ranks_select on public.ranks
   using (private.my_role() is not null);
 
 -- 看得到週報才看得到核閱章
+-- 系統管理員、本人
+drop policy if exists review_levels_select on public.review_levels;
+create policy review_levels_select on public.review_levels
+  for select to authenticated
+  using (private.is_admin() or (user_id = (select auth.uid()) and private.my_role() is not null));
+
 drop policy if exists report_stamps_select on public.report_stamps;
 create policy report_stamps_select on public.report_stamps
   for select to authenticated
@@ -381,10 +397,10 @@ create policy review_logs_select on public.review_logs
   using (exists (select 1 from public.reports r where r.id = report_id));
 
 revoke all on public.departments, public.profiles, public.manager_departments,
-              public.reports, public.review_logs, public.ranks, public.report_stamps
+              public.reports, public.review_logs, public.ranks, public.report_stamps, public.review_levels
   from anon, authenticated;
 grant select on public.departments, public.profiles, public.manager_departments,
-                public.reports, public.review_logs, public.ranks, public.report_stamps
+                public.reports, public.review_logs, public.ranks, public.report_stamps, public.review_levels
   to authenticated;
 
 -- =============================================================================
@@ -607,6 +623,9 @@ language sql stable security definer set search_path = '' as $$
   select distinct r.id, r.name, r.seniority
   from public.profiles v join public.ranks r on r.id = v.rank_id
   where v.active and v.role = 'user' and private.user_can_view(v.id, p_author)
+    -- 系統管理員有指定核閱層級時，只取指定的職級
+    and (not exists (select 1 from public.review_levels rl where rl.user_id = p_author)
+         or exists (select 1 from public.review_levels rl where rl.user_id = p_author and rl.rank_id = r.id))
   order by r.seniority
 $$;
 
@@ -809,6 +828,18 @@ begin
 end;
 $$;
 
+-- 移除不再高於本人職級的指定核閱層級（全部移除後即回到預設）
+create or replace function private.clean_review_levels()
+returns void language sql security definer set search_path = '' as $$
+  delete from public.review_levels rl
+  where not exists (
+    select 1 from public.profiles p
+    join public.ranks pr on pr.id = p.rank_id
+    join public.ranks r on r.id = rl.rank_id
+    where p.id = rl.user_id and p.role = 'user' and r.seniority > pr.seniority
+  )
+$$;
+
 -- =============================================================================
 -- RPC：系統管理員
 -- =============================================================================
@@ -967,8 +998,43 @@ begin
   select v_id, d.id from public.departments d
   where d.id = any (p_extra_depts) and d.id is distinct from p_department_id
   on conflict do nothing;
+  perform private.clean_review_levels();
   perform private.finalize_reviews();
   return v_id;
+end;
+$$;
+
+-- 指定某人週報的核閱層級。p_rank_ids 為 null 或空陣列＝預設（所有能查閱他的職級逐級核閱）；
+-- 否則只由這些職級依序核閱（須高於該人員的職級；沒有在職人員可查閱的層級會自動略過）
+create or replace function public.admin_set_review_levels(p_user_id uuid, p_rank_ids bigint[])
+returns void language plpgsql security definer set search_path = '' as $$
+declare
+  v_p public.profiles;
+  v_sen integer;
+begin
+  if not private.is_admin() then
+    raise exception '沒有權限。';
+  end if;
+  select * into v_p from public.profiles where id = p_user_id;
+  if not found then
+    raise exception '人員不存在。';
+  end if;
+  p_rank_ids := array(select distinct x from unnest(coalesce(p_rank_ids, '{}')) as x where x is not null);
+  if cardinality(p_rank_ids) > 0 then
+    if v_p.role <> 'user' then
+      raise exception '系統管理員不需要設定核閱層級。';
+    end if;
+    select seniority into v_sen from public.ranks where id = v_p.rank_id;
+    if exists (select 1 from unnest(p_rank_ids) as x where not exists (select 1 from public.ranks r where r.id = x)) then
+      raise exception '職級不存在。';
+    end if;
+    if exists (select 1 from public.ranks r where r.id = any (p_rank_ids) and r.seniority <= v_sen) then
+      raise exception '核閱層級必須是比該人員高的職級。';
+    end if;
+  end if;
+  delete from public.review_levels where user_id = p_user_id;
+  insert into public.review_levels (user_id, rank_id) select p_user_id, x from unnest(p_rank_ids) as x;
+  perform private.finalize_reviews();
 end;
 $$;
 
@@ -1033,6 +1099,7 @@ begin
   update public.report_stamps
      set seniority = case when rank_id = v_me.id then v_other.seniority else v_me.seniority end
    where rank_id in (v_me.id, v_other.id);
+  perform private.clean_review_levels();
   perform private.finalize_reviews();
 end;
 $$;
@@ -1453,7 +1520,7 @@ begin
       'admin_save_department', 'admin_delete_department', 'admin_save_user',
       'meeting_roster', 'save_meeting_minutes',
       'save_customer', 'customer_mentions', 'customer_records', 'customer_stats', 'admin_delete_customer',
-      'report_review_states', 'my_review_queue', 'admin_save_rank', 'admin_move_rank', 'admin_delete_rank')
+      'report_review_states', 'my_review_queue', 'admin_set_review_levels', 'admin_save_rank', 'admin_move_rank', 'admin_delete_rank')
   loop
     execute format('revoke all on function %s from public, anon', f);
     execute format('grant execute on function %s to authenticated', f);
