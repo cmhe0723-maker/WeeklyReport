@@ -1470,11 +1470,18 @@
   async function pageUsers(query) {
     if (!isAdmin()) return forbidden();
     const dept = Number(query.get('dept')) || 0;
-    const [departments, profiles, managed] = await Promise.all([
+    const [departments, profiles, managed, levels] = await Promise.all([
       sb.from('departments').select('id, name').order('name'),
       sb.from('profiles').select('id, username, name, role, department_id, active, rank:ranks(name, seniority)'),
       sb.from('manager_departments').select('user_id, department_id'),
+      sb.from('review_levels').select('user_id, rank_id'),
     ]).then((rs) => rs.map(must));
+    // 核閱層級：指定的職級（由低到高）；未指定顯示「預設」
+    const levelText = (u) => {
+      if (u.role === 'admin') return '—';
+      const ids = levels.filter((l) => l.user_id === u.id).map((l) => l.rank_id);
+      return ids.length ? ranks.filter((r) => ids.includes(r.id)).reverse().map((r) => r.name).join(' → ') : '<span class="muted">預設</span>';
+    };
     const deptName = Object.fromEntries(departments.map((d) => [d.id, d.name]));
     const users = profiles.filter((u) => !dept || u.department_id === dept).sort((a, b) =>
       (b.active - a.active) || (a.role === b.role ? 0 : a.role === 'admin' ? -1 : 1)
@@ -1486,7 +1493,7 @@
         <select name="dept"><option value="">全部部門</option>${departments.map((d) => `<option value="${d.id}" ${d.id === dept ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select>
       </form>
       <section class="card"><div class="table-wrap"><table>
-        <thead><tr><th>姓名</th><th>帳號</th><th>職級</th><th>所屬部門</th><th>額外可查閱部門</th><th>狀態</th><th></th></tr></thead>
+        <thead><tr><th>姓名</th><th>帳號</th><th>職級</th><th>所屬部門</th><th>額外可查閱部門</th><th>核閱層級</th><th>狀態</th><th></th></tr></thead>
         <tbody>${users.map((u) => `
           <tr class="${u.active ? '' : 'inactive'}">
             <td>${esc(u.name)}</td>
@@ -1494,6 +1501,7 @@
             <td>${u.role === 'admin' ? '<span class="tag tag-admin">系統管理員</span>' : `<span class="tag ${u.rank && ranks.find((r) => r.name === u.rank.name && r.is_manager) ? 'tag-manager' : ''}">${esc(u.rank ? u.rank.name : '—')}</span>`}</td>
             <td>${esc(deptName[u.department_id] || '—')}</td>
             <td>${u.role === 'admin' ? '全部' : esc(managed.filter((m) => m.user_id === u.id).map((m) => deptName[m.department_id]).join('、')) || '—'}</td>
+            <td class="small">${levelText(u).includes('<span') ? levelText(u) : esc(levelText(u))}</td>
             <td>${u.active ? '啟用' : '停用'}</td>
             <td class="right"><a class="btn btn-sm" href="#/admin/users/${u.id}">編輯</a></td>
           </tr>`).join('')}
@@ -1504,6 +1512,7 @@
         <ul>
           <li><b>職級</b>：可查閱同部門（含額外可查閱部門）中職級比自己低的人員與週報；同職級、較高職級看不到。職級名稱與高低在「<a href="#/admin/ranks">職級</a>」設定。</li>
           <li><b>逐級核閱</b>：週報由低到高、每一個職級各核閱一次（同職級任一人即可），全部完成才算「已查閱」。</li>
+          <li><b>核閱層級</b>：預設由所有能查閱該人員的職級逐級核閱；可在編輯人員時改為只由指定的職級核閱（例如專員只需經理、協理核閱）。</li>
           <li><b>主管權限</b>（在「職級」勾選）：可管理所屬及額外可查閱部門的客戶名錄、週會紀錄。</li>
           <li><b>系統管理員</b>：可查閱所有週報、代為完成核閱，並管理部門、職級、人員帳號與權限。</li>
         </ul>
@@ -1515,12 +1524,15 @@
     if (!isAdmin()) return forbidden();
     const departments = must(await sb.from('departments').select('id, name').order('name'));
     const lowest = ranks.length ? ranks[ranks.length - 1].id : null;
-    let user = { id: null, username: '', name: '', role: 'user', rank_id: lowest, department_id: null, active: true, managed: [] };
+    let user = { id: null, username: '', name: '', role: 'user', rank_id: lowest, department_id: null, active: true, managed: [], levels: [] };
     if (id) {
       const u = must(await sb.from('profiles').select('id, username, name, role, rank_id, department_id, active').eq('id', id).maybeSingle());
       if (!u) return errorPage('找不到人員', '人員不存在。');
-      const m = must(await sb.from('manager_departments').select('department_id').eq('user_id', id));
-      user = { ...u, managed: m.map((r) => r.department_id) };
+      const [m, lv] = await Promise.all([
+        sb.from('manager_departments').select('department_id').eq('user_id', id),
+        sb.from('review_levels').select('rank_id').eq('user_id', id),
+      ]).then((rs) => rs.map(must));
+      user = { ...u, managed: m.map((r) => r.department_id), levels: lv.map((r) => r.rank_id) };
     }
     layout(`
       <div class="page-head"><h1>${id ? '編輯人員' : '新增人員'}</h1><a href="#/admin/users">← 返回</a></div>
@@ -1540,6 +1552,13 @@
           ${!departments.length ? '<span class="muted">尚無部門</span>' : ''}
           ${departments.map((d) => `<label class="check-label"><input type="checkbox" name="managed" value="${d.id}" ${user.managed.includes(d.id) ? 'checked' : ''}> ${esc(d.name)}</label>`).join('')}
         </fieldset>
+        <fieldset class="managed" data-user-only>
+          <legend>週報核閱層級</legend>
+          <label class="check-label" style="flex-basis:100%"><input type="radio" name="level_mode" value="default" ${user.levels.length ? '' : 'checked'}> 預設：所有能查閱他的職級，由低到高逐級核閱</label>
+          <label class="check-label" style="flex-basis:100%"><input type="radio" name="level_mode" value="custom" ${user.levels.length ? 'checked' : ''}> 指定：只由勾選的職級，由低到高逐級核閱</label>
+          <div data-levels style="display:flex;flex-wrap:wrap;gap:.5rem 1.4rem;flex-basis:100%;padding-left:1.6rem"></div>
+          <p class="hint" style="flex-basis:100%;margin:0">只能選比他職級高的職級；勾選的職級若沒有在職人員可查閱他，會自動略過。</p>
+        </fieldset>
         <label>${id ? '重設密碼（留空表示不變更）' : '初始密碼（至少 8 個字元）'}
           <input type="password" name="password" minlength="8" ${id ? '' : 'required'} autocomplete="new-password">
         </label>
@@ -1552,10 +1571,28 @@
     const sync = () => root.querySelectorAll('[data-user-only]').forEach((el) => { el.hidden = role.value !== 'user'; });
     role.addEventListener('change', sync);
     sync();
+    // 核閱層級：列出比所選職級高的職級（由低到高），保留已勾選的
+    const rankSel = root.querySelector('[name="rank_id"]');
+    const levelBox = root.querySelector('[data-levels]');
+    const drawLevels = () => {
+      const checked = levelBox.children.length ? [...levelBox.querySelectorAll('input:checked')].map((x) => Number(x.value)) : user.levels;
+      const mine = ranks.find((r) => r.id === Number(rankSel.value));
+      const custom = root.querySelector('[name="level_mode"]:checked').value === 'custom';
+      const higher = mine ? ranks.filter((r) => r.seniority > mine.seniority).reverse() : [];
+      levelBox.hidden = !custom;
+      levelBox.innerHTML = higher.length
+        ? higher.map((r) => `<label class="check-label"><input type="checkbox" name="levels" value="${r.id}" ${checked.includes(r.id) ? 'checked' : ''}> ${esc(r.name)}</label>`).join('')
+        : '<span class="muted">沒有比這個職級高的職級</span>';
+    };
+    rankSel.addEventListener('change', drawLevels);
+    root.querySelectorAll('[name="level_mode"]').forEach((x) => x.addEventListener('change', drawLevels));
+    drawLevels();
     onSubmit(root.querySelector('[data-form]'), async (fd) => {
       const name = String(fd.get('name') || '').trim();
       const isUser = fd.get('role') === 'user';
-      must(await sb.rpc('admin_save_user', {
+      const levelIds = isUser && fd.get('level_mode') === 'custom' ? fd.getAll('levels').map(Number) : [];
+      if (isUser && fd.get('level_mode') === 'custom' && !levelIds.length) throw new Error('請至少勾選一個核閱層級，或改為「預設」。');
+      const savedId = must(await sb.rpc('admin_save_user', {
         p_id: user.id,
         p_username: String(fd.get('username') || '').trim(),
         p_name: name,
@@ -1566,6 +1603,7 @@
         p_active: fd.get('active') === '1',
         p_password: String(fd.get('password') || ''),
       }));
+      must(await sb.rpc('admin_set_review_levels', { p_user_id: savedId || user.id, p_rank_ids: levelIds }));
       setFlash('success', id ? `已更新人員「${name}」。` : `已新增人員「${name}」，首次登入需變更密碼。`);
       go('/admin/users');
     });
