@@ -1692,7 +1692,8 @@
     const ticket = routing;
     const visible = (id) => canManageMeeting(id) || id === me.department_id;
     const departments = (await fetchAll(() => sb.from('departments').select('id, name').order('name').order('id'))).filter((d) => visible(d.id));
-    const managed = departments.filter((d) => canManageMeeting(d.id));
+    // 可新增紀錄的部門：可管理的部門＋自己的部門（一般人員自己擔任記錄人，發布需主管）
+    const managed = departments.filter((d) => canManageMeeting(d.id) || (isWriter() && d.id === me.department_id));
     const dept = departments.find((d) => String(d.id) === query.get('dept'))?.id;
     const week = weekStartOf(query.get('week'));
     const meetings = await fetchAll(() => {
@@ -1747,7 +1748,7 @@
     if (ticket !== routing) return;
     if (!meeting) return errorPage('找不到週會紀錄', '紀錄不存在，或您沒有權限查看。');
     const canManage = canManageMeeting(meeting.department_id);
-    if (!id && (!dept || !canManage)) return forbidden();
+    if (!id && (!dept || !(canManage || (isWriter() && dept === me.department_id)))) return forbidden();
     const department = must(await sb.from('departments').select('name').eq('id', meeting.department_id).maybeSingle());
     if (ticket !== routing) return;
     if (!department) return errorPage('找不到部門', '請返回週會紀錄列表。');
@@ -1807,7 +1808,7 @@
           <label>全場附註（選填）<textarea name="notes" rows="4" maxlength="10000">${esc(meeting.notes)}</textarea></label>
           <div class="actions">
             <button class="btn ${canManage ? '' : 'btn-primary'}" value="draft">儲存草稿</button>
-            ${canManage ? '<button class="btn btn-primary" value="publish" data-confirm="確定發布？發布後將開放同部門人員查閱，並鎖定內容。">發布紀錄</button>' : ''}
+            ${canManage ? '<button class="btn btn-primary" value="publish" data-confirm="確定發布？發布後將開放同部門人員查閱，並鎖定內容。">發布紀錄</button>' : '<span class="muted small">草稿儲存後，請部門主管確認並發布。</span>'}
           </div>
         </section>
       </form>`, 'meetings');

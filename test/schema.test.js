@@ -395,7 +395,17 @@ test('週會紀錄：指定記錄人、草稿權限、版本衝突及發布', as
     [id, rev, dept, recorder, JSON.stringify(entries), publish]);
   const read = (uid, id) => as(uid, 'select * from meeting_minutes where id = $1', [id]);
 
-  await assert.rejects(write(amy, null, null, false), /沒有權限新增/);
+  // 一般人員可在自己的部門新增紀錄，但只能由自己擔任記錄人，也不能發布
+  await assert.rejects(write(amy, null, null, false, attendees, colleague), /沒有權限新增/);
+  await assert.rejects(write(amy, null, null, false, attendees, amy, d2), /沒有權限新增/);
+  await assert.rejects(write(amy, null, null, true), /請由部門主管/);
+  const [{ id: own }] = await write(amy, null, null, false);
+  assert.equal((await read(amy, own))[0].recorder_name, (await sys('select name from profiles where id = $1', [amy]))[0].name);
+  assert.equal((await read(colleague, own)).length, 0, '草稿只有記錄人與主管看得到');
+  assert.equal((await read(boss, own)).length, 1);
+  await write(boss, own, 1, true);
+  assert.ok((await read(colleague, own))[0].published_at);
+
   await assert.rejects(write(boss, null, null, false, attendees, bob), /有效的記錄人/);
   await assert.rejects(write(boss, null, null, true, []), /至少填寫一位/);
   await assert.rejects(write(boss, null, null, false, [{ name: 'Amy' }]), /格式或長度/);
@@ -404,7 +414,8 @@ test('週會紀錄：指定記錄人、草稿權限、版本衝突及發布', as
   assert.equal((await read(colleague, id)).length, 0);
   assert.equal((await read(bob, id)).length, 0);
   assert.equal((await as(amy, 'select * from meeting_roster($1, $2)', [d1, id])).some((p) => p.id === colleague), true);
-  assert.equal((await as(colleague, 'select * from meeting_roster($1, $2)', [d1, id])).length, 0);
+  assert.ok((await as(colleague, 'select * from meeting_roster($1, null)', [d1])).length > 0, '同部門人員可取得名單');
+  assert.equal((await as(bob, 'select * from meeting_roster($1, null)', [d1])).length, 0, '別部門取不到');
   await assert.rejects(as(null, 'select * from meeting_minutes'), /permission denied/);
   await assert.rejects(as(amy, 'update meeting_minutes set notes = $1 where id = $2', ['x', id]), /permission denied/);
   await assert.rejects(write(colleague, id, 1, false), /沒有權限編輯/);

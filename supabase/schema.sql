@@ -1401,19 +1401,14 @@ create policy meeting_minutes_select on public.meeting_minutes
 revoke all on public.meeting_minutes from anon, authenticated;
 grant select on public.meeting_minutes to authenticated;
 
--- 只提供登打與會名單所需的姓名。記錄人限本人負責的草稿。
+-- 只提供登打與會名單所需的姓名：可管理該部門者、該部門的人員
 create or replace function public.meeting_roster(p_department_id bigint, p_meeting_id bigint)
 returns table (id uuid, name text)
 language sql stable security definer set search_path = '' as $$
   select p.id, p.name
   from public.profiles p
   where p.active and p.department_id = p_department_id
-    and (private.can_review_dept(p_department_id)
-         or (p_department_id = private.my_dept() and exists (
-           select 1 from public.meeting_minutes m
-           where m.id = p_meeting_id and m.department_id = p_department_id
-             and m.recorder_id = auth.uid() and m.published_at is null
-         )))
+    and (private.can_review_dept(p_department_id) or p_department_id = private.my_dept())
   order by p.name, p.id
 $$;
 
@@ -1429,7 +1424,10 @@ declare
   v_id bigint;
 begin
   if p_id is null then
-    if not v_can_manage or p_department_id is null then
+    -- 新增：可管理該部門者；或該部門的人員（自己擔任記錄人，發布仍需主管）
+    if p_department_id is null
+       or not (v_can_manage or (p_department_id = private.my_dept() and private.my_role() = 'user'
+                                and p_recorder_id = auth.uid())) then
       raise exception '您沒有權限新增此部門的週會紀錄。';
     end if;
   else
@@ -1456,6 +1454,8 @@ begin
     select p.name into v_recorder_name from public.profiles p
     where p.id = p_recorder_id and p.active
       and (p.department_id = p_department_id or p.id = auth.uid());
+  elsif p_id is null and p_recorder_id = auth.uid() then
+    select p.name into v_recorder_name from public.profiles p where p.id = auth.uid() and p.active;
   end if;
   if v_recorder_name is null then
     raise exception '請指定有效的記錄人。';
