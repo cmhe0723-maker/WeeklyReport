@@ -1756,14 +1756,20 @@
     const back = '<a class="small" href="#/meetings">返回週會紀錄</a>';
     if (meeting.published_at) {
       layout(`
-        <div class="page-head"><div>${back}<h1>週會紀錄</h1></div>${meetingBadge(meeting)}</div>
+        <div class="page-head"><div><span class="no-print">${back}</span><h1>週會紀錄 <span class="print-only-inline">— ${esc(department.name)}</span></h1></div>
+          <div class="row-gap">${meetingBadge(meeting)}${printButton()}</div></div>
         <section class="card field-grid">
           <div><strong>部門</strong><div>${esc(department.name)}</div></div>
           <div><strong>會議日期／週次</strong><div>${esc(meeting.meeting_date)} · ${weekLabel(weekStartOf(meeting.meeting_date))}</div></div>
           <div><strong>記錄人</strong><div>${esc(meeting.recorder_name)}</div></div>
         </section>
-        <section class="card stack">
-          <h2>與會人員報告</h2>
+        <section class="card stack meeting-view">
+          <h2>與會人員報告 <span class="muted small">（${meeting.attendees.length} 位）</span></h2>
+          <div class="print-only">${meeting.attendees.map((a, i) => `<div class="meeting-print-item">
+            <h3>${i + 1}. ${esc(a.name)}</h3>
+            <div class="pre">${esc(a.report) || '—'}</div>
+            ${a.note ? `<div class="meeting-print-note"><strong>個人附註：</strong>${esc(a.note)}</div>` : ''}
+          </div>`).join('')}</div>
           ${meeting.attendees.map((a) => `<details class="meeting-attendee">
             <summary>${esc(a.name)}</summary>
             <div class="stack meeting-attendee-body">

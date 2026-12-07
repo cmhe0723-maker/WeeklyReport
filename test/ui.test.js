@@ -958,7 +958,18 @@ test('週會紀錄：登打、調整順序、記錄人續編、發布與週次�
     await amy.getByText('共同公告').waitFor();
     assert.deepEqual(await amy.locator('summary').allTextContents(), ['來賓', '陳小明']);
     await amy.locator('summary').filter({ hasText: '陳小明' }).click();
-    await amy.getByText('記錄人補登').waitFor();
+    await amy.locator('details.meeting-attendee').getByText('記錄人補登').waitFor();
+    // 列印：有列印按鈕；列印版面展開所有人的報告，隱藏可折疊的清單
+    assert.equal(await amy.getByRole('button', { name: /列印／輸出 PDF/ }).count(), 1);
+    await amy.emulateMedia({ media: 'print' });
+    assert.deepEqual(await amy.locator('.meeting-print-item h3').allTextContents(), ['1. 來賓', '2. 陳小明']);
+    assert.equal(await amy.locator('.meeting-print-item').first().isVisible(), true);
+    assert.equal(await amy.locator('details.meeting-attendee').first().isVisible(), false);
+    assert.match(await amy.locator('.meeting-print-item').last().textContent(), /記錄人補登/);
+    assert.match(await amy.locator('.meeting-print-item').first().textContent(), /個人附註：來賓附註/);
+    await shot(amy, 'g-meeting-print');
+    await amy.emulateMedia({ media: 'screen' });
+    assert.equal(await amy.locator('.meeting-print-item').first().isVisible(), false);
   } finally {
     await boss.context().close();
     await amy.context().close();
