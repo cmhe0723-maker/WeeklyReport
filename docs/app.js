@@ -1800,6 +1800,7 @@
             <button type="button" class="btn" data-add-person>加入人員</button>
             <button type="button" class="btn" data-add-guest>加入臨時出席者</button>
           </div>
+          ${id ? '' : '<p class="hint">已預先列出部門所有人員；未出席的人員請按「移除」。</p>'}
           <div class="stack" data-attendees></div>
         </section>
         <section class="card stack">
@@ -1823,6 +1824,10 @@
         row.querySelector('[data-up]').disabled = i === 0;
         row.querySelector('[data-down]').disabled = i === rows.length - 1;
       }
+      // 已在名單上的人員不能重複加入
+      const listed = new Set(rows.map((row) => row.querySelector('[name=attendee_name]').value.trim()));
+      [...rosterSelect.options].forEach((o) => { if (o.value) o.hidden = o.disabled = listed.has(roster[Number(o.value)].name); });
+      if (rosterSelect.selectedOptions[0] && rosterSelect.selectedOptions[0].disabled) rosterSelect.value = '';
       addPerson.disabled = !rosterSelect.value || rows.length >= 100;
       addGuest.disabled = rows.length >= 100;
     };
@@ -1844,7 +1849,7 @@
         </div>`;
       entries.append(row);
       const name = row.querySelector('input');
-      name.addEventListener('input', () => { row.querySelector('summary').textContent = name.value.trim() || '臨時出席者'; });
+      name.addEventListener('input', () => { row.querySelector('summary').textContent = name.value.trim() || '臨時出席者'; syncOrder(); });
       row.querySelector('[data-up]').addEventListener('click', () => {
         row.previousElementSibling?.before(row);
         syncOrder();
@@ -1869,7 +1874,8 @@
         dirty = true;
       }
     }
-    meeting.attendees.forEach((a) => addAttendee(a));
+    // 新增紀錄時，預設部門所有人員皆出席（未出席者可移除）
+    (id ? meeting.attendees : roster.slice(0, 100).map((p) => ({ name: p.name }))).forEach((a) => addAttendee(a));
     syncOrder();
     rosterSelect.addEventListener('change', syncOrder);
     addPerson.addEventListener('click', () => {
