@@ -912,9 +912,18 @@ test('週會紀錄：登打、調整順序、記錄人續編、發布與週次�
     await boss.getByRole('button', { name: '新增紀錄' }).click();
     await boss.getByLabel('會議日期').fill(LAST_WEEK);
     await boss.getByLabel('記錄人').selectOption(U.amy);
-    await boss.getByLabel('部門人員').selectOption({ label: '陳小明' });
-    await boss.getByRole('button', { name: '加入人員', exact: true }).click();
+    // 預設列出部門所有人員；已在名單上的人員不能從下拉選單重複加入
     const entries = boss.locator('details.meeting-attendee');
+    assert.deepEqual(await entries.locator('summary').allTextContents(), ['王經理', '陳小明']);
+    const enabledOptions = () => boss.$$eval('[data-roster] option', (o) => o.filter((x) => x.value && !x.disabled).map((x) => x.textContent));
+    assert.deepEqual(await enabledOptions(), []);
+    await shot(boss, 'f-meeting-new');
+    // 王經理未出席 → 移除後可再從下拉選單加入
+    await entries.first().locator('summary').click();
+    await entries.first().getByRole('button', { name: '移除' }).click();
+    assert.deepEqual(await entries.locator('summary').allTextContents(), ['陳小明']);
+    assert.deepEqual(await enabledOptions(), ['王經理']);
+    await entries.first().locator('summary').click();
     await entries.first().getByLabel('報告內容').fill('第一段週會報告');
     await boss.getByRole('button', { name: '加入臨時出席者' }).click();
     await entries.last().getByLabel('姓名').fill('來賓');
