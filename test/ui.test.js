@@ -310,6 +310,9 @@ function rpc(fn, args, uid) {
         .map(({ id, name }) => ({ id, name }));
     case 'save_meeting_minutes': {
       const previous = db.meeting_minutes.find((m) => m.id === args.p_id);
+      const manage = canReviewDept(uid, args.p_department_id);
+      if (!previous && !manage && !(me.department_id === args.p_department_id && me.role === 'user' && args.p_recorder_id === uid)) throw new RpcError('您沒有權限新增此部門的週會紀錄。');
+      if (args.p_publish && !manage) throw new RpcError('請由部門主管或系統管理員發布。');
       const meeting = {
         id: previous?.id ?? db.meeting_minutes.length + 1,
         department_id: args.p_department_id, meeting_date: args.p_meeting_date,
@@ -959,6 +962,37 @@ test('週會紀錄：登打、調整順序、記錄人續編、發布與週次�
   } finally {
     await boss.context().close();
     await amy.context().close();
+  }
+});
+
+test('週會紀錄：一般人員也能新增紀錄（自己擔任記錄人），由主管發布', async () => {
+  const amy = await login('amy');
+  const boss = await login('boss');
+  try {
+    await amy.getByRole('link', { name: '週會紀錄', exact: true }).click();
+    await amy.getByRole('button', { name: '新增紀錄' }).click();
+    await amy.getByRole('heading', { name: '新增週會紀錄' }).waitFor();
+    assert.equal(await amy.getByLabel('記錄人').count(), 0, '一般人員不能指定記錄人');
+    assert.equal(await amy.getByRole('button', { name: '發布紀錄' }).count(), 0);
+    assert.match(await amy.textContent('form'), /請部門主管確認並發布/);
+    const entries = amy.locator('details.meeting-attendee');
+    assert.deepEqual(await entries.locator('summary').allTextContents(), ['王經理', '陳小明'], '一般人員也有預設名單');
+    await amy.getByLabel('會議日期').fill(THIS_WEEK);
+    await entries.last().locator('summary').click();
+    await entries.last().getByLabel('報告內容').fill('專員自行建立');
+    await amy.getByRole('button', { name: '儲存草稿' }).click();
+    await amy.getByText('已儲存週會草稿。').waitFor();
+    const saved = rpcCalls.filter((c) => c.fn === 'save_meeting_minutes').at(-1);
+    assert.equal(saved.uid, U.amy);
+    assert.equal(saved.args.p_recorder_id, U.amy);
+    assert.equal(saved.args.p_publish, false);
+
+    await boss.goto(amy.url());
+    await boss.getByRole('button', { name: '發布紀錄' }).click();
+    await boss.getByText('已發布週會紀錄。').waitFor();
+  } finally {
+    await amy.context().close();
+    await boss.context().close();
   }
 });
 
