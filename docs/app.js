@@ -1685,6 +1685,19 @@
   function departmentOptions(departments, selected) {
     return departments.map((d) => `<option value="${d.id}" ${d.id === selected ? 'selected' : ''}>${esc(d.name)}</option>`).join('');
   }
+  // 刪除週會紀錄（草稿或已發布）：系統管理員、具主管權限的職級（負責的部門）
+  const deleteMeetingButton = (dept) => (canManageMeeting(dept)
+    ? '<button type="button" class="btn btn-danger-outline no-print" data-del-meeting data-confirm="確定刪除這份週會紀錄？刪除後無法復原。">刪除紀錄</button>' : '');
+  function bindDeleteMeeting(id) {
+    root.querySelector('[data-del-meeting]')?.addEventListener('click', async () => {
+      try {
+        must(await sb.rpc('admin_delete_meeting', { p_id: id }));
+        dirty = false;
+        setFlash('success', '已刪除週會紀錄。');
+        go('/meetings');
+      } catch (e) { window.alert(e.message); }
+    });
+  }
   function meetingBadge(meeting) {
     return meeting.published_at ? '<span class="badge badge-ok">已發布</span>' : badge('draft');
   }
@@ -1757,7 +1770,7 @@
     if (meeting.published_at) {
       layout(`
         <div class="page-head"><div><span class="no-print">${back}</span><h1>週會紀錄 <span class="print-only-inline">— ${esc(department.name)}</span></h1></div>
-          <div class="row-gap">${meetingBadge(meeting)}${printButton()}</div></div>
+          <div class="row-gap">${meetingBadge(meeting)}${printButton()}${deleteMeetingButton(meeting.department_id)}</div></div>
         <section class="card field-grid">
           <div><strong>部門</strong><div>${esc(department.name)}</div></div>
           <div><strong>會議日期／週次</strong><div>${esc(meeting.meeting_date)} · ${weekLabel(weekStartOf(meeting.meeting_date))}</div></div>
@@ -1779,6 +1792,7 @@
           </details>`).join('')}
         </section>
         ${meeting.notes ? `<section class="card"><h2>全場附註</h2><div class="pre">${esc(meeting.notes)}</div></section>` : ''}`, 'meetings');
+      bindDeleteMeeting(id);
       return;
     }
 
@@ -1786,7 +1800,7 @@
     if (ticket !== routing) return;
     const recorders = new Map([[meeting.recorder_id, meeting.recorder_name], [me.id, me.name], ...roster.map((p) => [p.id, p.name])]);
     layout(`
-      <div class="page-head"><div>${back}<h1>${id ? '編輯週會紀錄' : '新增週會紀錄'}</h1></div>${id ? meetingBadge(meeting) : ''}</div>
+      <div class="page-head"><div>${back}<h1>${id ? '編輯週會紀錄' : '新增週會紀錄'}</h1></div>${id ? `<div class="row-gap">${meetingBadge(meeting)}${deleteMeetingButton(meeting.department_id)}</div>` : ''}</div>
       <form class="stack" data-meeting-form>
         <div data-error role="alert"></div>
         <section class="card stack">
@@ -1819,6 +1833,7 @@
         </section>
       </form>`, 'meetings');
 
+    if (id) bindDeleteMeeting(id);
     const form = root.querySelector('[data-meeting-form]');
     const entries = form.querySelector('[data-attendees]');
     const rosterSelect = form.querySelector('[data-roster]');
