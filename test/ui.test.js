@@ -325,6 +325,11 @@ function rpc(fn, args, uid) {
       else db.meeting_minutes.push(meeting);
       return meeting.id;
     }
+    case 'admin_delete_meeting':
+      if (!db.meeting_minutes.some((m) => m.id === args.p_id)) throw new RpcError('週會紀錄不存在。');
+      if (!canReviewDept(uid, db.meeting_minutes.find((m) => m.id === args.p_id).department_id)) throw new RpcError('只有系統管理員或具主管權限的人員可以刪除週會紀錄。');
+      db.meeting_minutes = db.meeting_minutes.filter((m) => m.id !== args.p_id);
+      return null;
     case 'customer_records':
       return mentions([args.p_customer_id], uid)
         .sort((a, b) => (a.record_date < b.record_date ? 1 : a.record_date > b.record_date ? -1 : b.report_id - a.report_id))
@@ -998,9 +1003,32 @@ test('週會紀錄：一般人員也能新增紀錄（自己擔任記錄人）�
     assert.equal(saved.args.p_recorder_id, U.amy);
     assert.equal(saved.args.p_publish, false);
 
+    assert.equal(await amy.getByRole('button', { name: '刪除紀錄' }).count(), 0);
     await boss.goto(amy.url());
     await boss.getByRole('button', { name: '發布紀錄' }).click();
     await boss.getByText('已發布週會紀錄。').waitFor();
+
+    // 具主管權限的主管：刪除已發布的紀錄（一般人員沒有刪除按鈕）
+    const meetingId = Number(boss.url().match(/meetings\/(\d+)/)[1]);
+    await amy.reload(); // 同一網址，重新載入以顯示已發布的版本
+    await amy.getByRole('button', { name: /列印／輸出 PDF/ }).waitFor();
+    assert.equal(await amy.getByRole('button', { name: '刪除紀錄' }).count(), 0);
+    await boss.getByRole('button', { name: '刪除紀錄' }).click(); // 登入時已設定自動確認
+    await boss.getByText('已刪除週會紀錄。').waitFor();
+    assert.deepEqual(rpcCalls.filter((c) => c.fn === 'admin_delete_meeting').at(-1).args, { p_id: meetingId });
+    assert.equal(db.meeting_minutes.some((m) => m.id === meetingId), false);
+    assert.equal(await boss.locator(`a[href="#/meetings/${meetingId}"]`).count(), 0);
+
+    // 系統管理員：刪除草稿
+    const adm = await login('admin');
+    await adm.waitForSelector('.stats');
+    const draftId = db.meeting_minutes.length + 1;
+    db.meeting_minutes.push({ id: draftId, department_id: 1, meeting_date: THIS_WEEK, recorder_id: U.amy, recorder_name: '陳小明', attendees: [], notes: '', published_at: null, revision: 1 });
+    await adm.goto(base + `#/meetings/${draftId}`);
+    await adm.getByRole('button', { name: '刪除紀錄' }).click();
+    await adm.getByText('已刪除週會紀錄。').waitFor();
+    assert.equal(db.meeting_minutes.some((m) => m.id === draftId), false);
+    await adm.context().close();
   } finally {
     await amy.context().close();
     await boss.context().close();

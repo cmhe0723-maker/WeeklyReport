@@ -432,6 +432,21 @@ test('週會紀錄：指定記錄人、草稿權限、版本衝突及發布', as
   assert.equal(published.notes, '全場附註');
   assert.equal((await read(bob, id)).length, 0);
   await assert.rejects(write(boss, id, 3, false), /已發布/);
+
+  // 刪除：系統管理員、具主管權限的職級（負責的部門）；草稿、已發布皆可
+  await assert.rejects(as(amy, 'select public.admin_delete_meeting($1)', [id]), /只有系統管理員或具主管權限/);
+  await assert.rejects(as(colleague, 'select public.admin_delete_meeting($1)', [id]), /只有系統管理員或具主管權限/);
+  await assert.rejects(as(null, 'select public.admin_delete_meeting($1)', [id]), /permission denied/);
+  // 取消經理的主管權限 → 不能刪除；恢復後可以
+  const [{ id: mgrRank }] = await sys("select id from ranks where name = '經理'");
+  await as(admin, "select public.admin_save_rank($1, '經理', false)", [mgrRank]);
+  await assert.rejects(as(boss, 'select public.admin_delete_meeting($1)', [id]), /只有系統管理員或具主管權限/);
+  await as(admin, "select public.admin_save_rank($1, '經理', true)", [mgrRank]);
+  await as(boss, 'select public.admin_delete_meeting($1)', [id]);
+  assert.equal((await sys('select count(*)::int as n from meeting_minutes where id = $1', [id]))[0].n, 0);
+  await assert.rejects(as(admin, 'select public.admin_delete_meeting($1)', [id]), /不存在/);
+  const [{ id: draft }] = await write(boss, null, null, false);
+  await as(admin, 'select public.admin_delete_meeting($1)', [draft]);
 });
 
 test('職級：只看得到同部門（含額外部門）職級較低的人員', async () => {

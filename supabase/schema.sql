@@ -1506,6 +1506,24 @@ begin
 end
 $$;
 
+-- 刪除週會紀錄（草稿或已發布）：系統管理員；或具主管權限的職級（所屬及額外可查閱部門）。
+-- 哪些職級有主管權限由系統管理員在「職級」頁設定
+create or replace function public.admin_delete_meeting(p_id bigint)
+returns void language plpgsql security definer set search_path = '' as $$
+declare
+  v_dept bigint;
+begin
+  select department_id into v_dept from public.meeting_minutes where id = p_id for update;
+  if not found then
+    raise exception '週會紀錄不存在。';
+  end if;
+  if not private.can_review_dept(v_dept) then
+    raise exception '只有系統管理員或具主管權限的人員可以刪除週會紀錄。';
+  end if;
+  delete from public.meeting_minutes where id = p_id;
+end;
+$$;
+
 -- =============================================================================
 -- 函式權限：RPC 只開放給已登入者；內部函式不開放
 -- =============================================================================
@@ -1518,7 +1536,7 @@ begin
     where n.nspname = 'public' and p.proname in (
       'save_report', 'delete_draft', 'change_my_password', 'review_report', 'review_reports',
       'admin_save_department', 'admin_delete_department', 'admin_save_user',
-      'meeting_roster', 'save_meeting_minutes',
+      'meeting_roster', 'save_meeting_minutes', 'admin_delete_meeting',
       'save_customer', 'customer_mentions', 'customer_records', 'customer_stats', 'admin_delete_customer',
       'report_review_states', 'my_review_queue', 'admin_set_review_levels', 'admin_save_rank', 'admin_move_rank', 'admin_delete_rank')
   loop
