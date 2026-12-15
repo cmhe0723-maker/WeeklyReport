@@ -325,6 +325,12 @@ function rpc(fn, args, uid) {
       else db.meeting_minutes.push(meeting);
       return meeting.id;
     }
+    case 'admin_delete_report':
+      if (!isAdminUser(uid)) throw new RpcError('只有系統管理員可以刪除週報。');
+      if (!db.reports.some((r) => r.id === args.p_id)) throw new RpcError('週報不存在。');
+      db.reports = db.reports.filter((r) => r.id !== args.p_id);
+      db.report_stamps = db.report_stamps.filter((x) => x.report_id !== args.p_id);
+      return null;
     case 'admin_delete_meeting':
       if (!db.meeting_minutes.some((m) => m.id === args.p_id)) throw new RpcError('週會紀錄不存在。');
       if (!canReviewDept(uid, db.meeting_minutes.find((m) => m.id === args.p_id).department_id)) throw new RpcError('只有系統管理員或具主管權限的人員可以刪除週會紀錄。');
@@ -1145,6 +1151,34 @@ test('指定核閱層級：系統管理員設定專員只由經理核閱', async
   await adm.waitForSelector('.alert-success');
   assert.deepStrictEqual(rpcCalls.filter((c) => c.fn === 'admin_set_review_levels').at(-1).args, { p_user_id: U.amy, p_rank_ids: [] });
   for (const p of [adm, boss]) await p.context().close();
+});
+
+test('系統管理員可刪除週報；主管與作者沒有刪除按鈕', async () => {
+  const WEEKX = addDaysStr(LAST_WEEK, -21);
+  const rid = Math.max(...db.reports.map((x) => x.id)) + 1;
+  db.reports.push({ id: rid, user_id: U.amy, week_start: WEEKX, work_summary: '', daily_work: ['要刪除的週報', '', '', '', '', '', ''], daily_entries: [],
+    customer_visits: '', sales_progress: '', next_week_plan: '', issues: '', status: 'submitted', submitted_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(), reviewed_at: null, reviewed_by: null, reviewer_name: '', review_comment: '' });
+  const boss = await login('boss');
+  const amy = await login('amy');
+  const adm = await login('admin');
+  try {
+    for (const p of [boss, amy]) {
+      await p.goto(base + `#/reports/${rid}`);
+      await p.getByText('要刪除的週報').waitFor();
+      assert.equal(await p.getByRole('button', { name: '刪除週報' }).count(), 0);
+    }
+    await adm.waitForSelector('.stats');
+    await adm.goto(base + `#/reports/${rid}?back=${encodeURIComponent('/review?week=all')}`);
+    await adm.getByText('要刪除的週報').waitFor();
+    await adm.getByRole('button', { name: '刪除週報' }).click(); // 登入時已設定自動確認
+    await adm.getByText(/已刪除陳小明的週報/).waitFor();
+    assert.deepEqual(rpcCalls.filter((c) => c.fn === 'admin_delete_report').at(-1).args, { p_id: rid });
+    assert.equal(db.reports.some((r) => r.id === rid), false);
+    assert.match(adm.url(), /#\/review/);
+  } finally {
+    for (const p of [boss, amy, adm]) await p.context().close();
+  }
 });
 
 test('全程沒有 JavaScript 錯誤', () => {
