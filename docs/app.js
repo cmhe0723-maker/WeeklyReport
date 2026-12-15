@@ -884,6 +884,7 @@
           ${isOwner && !locked ? `<a class="btn" href="#/reports/${report.id}/edit">編輯</a>
             ${report.status === 'draft' ? '<button class="btn btn-danger" data-delete data-confirm="確定刪除這份草稿？">刪除</button>' : ''}` : ''}
           ${printButton()}
+          ${isAdmin() ? `<button class="btn btn-danger-outline" data-admin-delete data-confirm="確定刪除${esc(author.name)}的這份週報？核閱章與核閱紀錄會一併刪除，無法復原。">刪除週報</button>` : ''}
         </div>
       </div>
       <div class="grid-2">
@@ -910,6 +911,13 @@
         must(await sb.rpc('delete_draft', { p_id: report.id }));
         setFlash('success', '草稿已刪除。');
         go('/reports');
+      } catch (e) { window.alert(e.message); }
+    });
+    root.querySelector('[data-admin-delete]')?.addEventListener('click', async () => {
+      try {
+        must(await sb.rpc('admin_delete_report', { p_id: report.id }));
+        setFlash('success', `已刪除${author.name}的週報（${weekLabel(report.week_start)}）。`);
+        go(/^\/reports\/\d+/.test(back) ? '/review' : back);
       } catch (e) { window.alert(e.message); }
     });
     const form = root.querySelector('[data-review]');

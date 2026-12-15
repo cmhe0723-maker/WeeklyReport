@@ -641,6 +641,23 @@ test('逐級核閱：人員與職級異動、刪除職級、每人只能核閱�
   await sys('update profiles set department_id = $2 where id = $1', [S, dF]);
 });
 
+test('系統管理員可刪除週報（含核閱章與紀錄），其他人不行', async () => {
+  const id = async (u) => (await sys('select id from profiles where username = $1', [u]))[0].id;
+  const [S, G] = await Promise.all(['f_staff', 'f_dep'].map(id));
+  const rid = await save(S, null, '2027-04-05', '要刪除的週報', true);
+  await as(G, "select public.review_report($1, 'review', '已閱')", [rid]);
+  const del = (uid) => as(uid, 'select public.admin_delete_report($1)', [rid]);
+  await assert.rejects(del(S), /只有系統管理員/);
+  await assert.rejects(del(G), /只有系統管理員/);
+  await assert.rejects(del(null), /permission denied/);
+  await del(admin);
+  const n = async (t) => (await sys(`select count(*)::int as n from ${t} where ${t === 'reports' ? 'id' : 'report_id'} = $1`, [rid]))[0].n;
+  assert.deepStrictEqual([await n('reports'), await n('report_stamps'), await n('review_logs')], [0, 0, 0]);
+  await assert.rejects(del(admin), /週報不存在/);
+  // 刪除後該週可重新填寫
+  await save(S, null, '2027-04-05', '重新填寫', false);
+});
+
 test('指定核閱層級：系統管理員設定某人週報由哪些職級核閱', async () => {
   const id = async (u) => (await sys('select id from profiles where username = $1', [u]))[0].id;
   const [S, G, M, V] = await Promise.all(['f_staff', 'f_dep', 'f_mgr', 'f_vp'].map(id));

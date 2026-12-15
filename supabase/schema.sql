@@ -582,6 +582,20 @@ begin
 end;
 $$;
 
+-- 刪除任何週報（草稿、已提交、已核閱皆可）：限系統管理員。核閱章與核閱紀錄一併刪除
+create or replace function public.admin_delete_report(p_id bigint)
+returns void language plpgsql security definer set search_path = '' as $$
+begin
+  if not private.is_admin() then
+    raise exception '只有系統管理員可以刪除週報。';
+  end if;
+  delete from public.reports where id = p_id;
+  if not found then
+    raise exception '週報不存在。';
+  end if;
+end;
+$$;
+
 -- 變更自己的密碼（需輸入目前密碼）
 create or replace function public.change_my_password(p_current text, p_new text)
 returns void language plpgsql security definer set search_path = '' as $$
@@ -1536,7 +1550,7 @@ begin
     where n.nspname = 'public' and p.proname in (
       'save_report', 'delete_draft', 'change_my_password', 'review_report', 'review_reports',
       'admin_save_department', 'admin_delete_department', 'admin_save_user',
-      'meeting_roster', 'save_meeting_minutes', 'admin_delete_meeting',
+      'meeting_roster', 'save_meeting_minutes', 'admin_delete_meeting', 'admin_delete_report',
       'save_customer', 'customer_mentions', 'customer_records', 'customer_stats', 'admin_delete_customer',
       'report_review_states', 'my_review_queue', 'admin_set_review_levels', 'admin_save_rank', 'admin_move_rank', 'admin_delete_rank')
   loop
