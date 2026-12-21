@@ -624,9 +624,9 @@ $$;
 
 -- =============================================================================
 -- RPC：逐級核閱
---   核閱層級＝能查閱作者的在職人員所屬職級（由低到高，同層級任一人核閱即可）。
---   必須由低到高依序核閱；所有層級都核閱後才算「已查閱」（reports.reviewed_at）。
---   有任何核閱章後作者不能再修改；只能撤回自己的章，且上一層級尚未核閱。
+--   核閱層級＝能查閱作者的在職人員所屬職級（同層級任一人核閱即可）。
+--   各層級可隨時核閱，不必等前一層級；所有層級都核閱後才算「已查閱」（reports.reviewed_at）。
+--   有任何核閱章後作者不能再修改；每個人隨時可撤回自己的章。
 --   系統管理員可代為完成核閱、或撤回全部核閱（避免層級無人時卡住）。
 -- =============================================================================
 
@@ -650,13 +650,12 @@ returns table (author_id uuid, status text, complete boolean, levels jsonb,
 language sql stable security definer set search_path = '' as $$
   with r as (select * from public.reports where id = p_report_id),
   s as (select * from public.report_stamps where report_id = p_report_id),
-  mx as (select max(seniority) filter (where not is_admin) as top from s),
+  -- 尚未核閱的層級（各層級可隨時核閱，不必依序）
   p as (
     select c.rank_id, c.rank_name, c.seniority
-    from r cross join mx cross join lateral private.review_chain(r.user_id) as c
+    from r cross join lateral private.review_chain(r.user_id) as c
     where r.reviewed_at is null and r.status = 'submitted'
       and not exists (select 1 from s where s.rank_id = c.rank_id)
-      and c.seniority > coalesce(mx.top, -2147483648)
   ),
   lv as (
     select s.seniority, jsonb_build_object('rank_name', s.rank_name, 'stamped', true, 'admin', s.is_admin,
@@ -686,13 +685,18 @@ returns table (report_id bigint, complete boolean, levels jsonb, next_rank_name 
                can_stamp boolean, can_withdraw boolean, is_admin boolean)
 language sql stable security definer set search_path = '' as $$
   select r.id, st.complete, st.levels, st.next_rank_name,
-         coalesce(not st.complete and st.status = 'submitted' and st.next_rank_id is not null
-                  and st.next_rank_id = (select p.rank_id from public.profiles p
-                                         where p.id = auth.uid() and p.active and p.role = 'user')
+         -- 可核閱：自己的職級是這份週報尚未核閱的層級，且自己還沒核閱過
+         coalesce(not st.complete and st.status = 'submitted'
                   and private.user_can_view(auth.uid(), r.user_id)
+                  and exists (select 1 from private.review_chain(r.user_id) c
+                              join public.profiles me on me.id = auth.uid() and me.active and me.role = 'user'
+                              where c.rank_id = me.rank_id
+                                and not exists (select 1 from public.report_stamps x
+                                                where x.report_id = r.id and x.rank_id = c.rank_id))
                   and not exists (select 1 from public.report_stamps x where x.report_id = r.id and x.user_id = auth.uid()), false),
+         -- 可撤回：自己蓋過章（隨時可撤回自己的章）；舊版已查閱的週報由原查閱人撤回
          coalesce(not private.is_admin()
-                  and ((st.has_stamps and st.top_user = auth.uid())
+                  and (exists (select 1 from public.report_stamps x where x.report_id = r.id and x.user_id = auth.uid() and not x.is_admin)
                        or (not st.has_stamps and st.complete and st.reviewed_by = auth.uid()
                            and private.can_view_user(r.user_id))), false),
          private.is_admin()
@@ -729,11 +733,11 @@ begin
       insert into public.report_stamps (report_id, rank_id, is_admin, rank_name, seniority, user_id, user_name, comment)
       values (p_id, null, true, '系統管理員', 1000000, auth.uid(), v_me.name, v_comment);
     else
-      if v_st.next_rank_id is null then
-        raise exception '這份週報沒有其他可核閱的層級，請由系統管理員代為完成核閱。';
+      if not exists (select 1 from private.review_chain(v_r.user_id) c where c.rank_id = v_me.rank_id) then
+        raise exception '您的職級不是這份週報的核閱層級。';
       end if;
-      if v_st.next_rank_id is distinct from v_me.rank_id then
-        raise exception '目前輪到「%」核閱，請等前一層級完成後再核閱。', v_st.next_rank_name;
+      if exists (select 1 from public.report_stamps where report_id = p_id and rank_id = v_me.rank_id) then
+        raise exception '您的職級已有人核閱過這份週報。';
       end if;
       if exists (select 1 from public.report_stamps where report_id = p_id and user_id = auth.uid()) then
         raise exception '您已核閱過這份週報（每人只能核閱一個層級）。';
@@ -755,14 +759,13 @@ begin
   elsif p_action = 'unreview' then
     if v_admin then
       delete from public.report_stamps where report_id = p_id;
-    elsif v_st.has_stamps and v_st.top_user = auth.uid() then
-      delete from public.report_stamps
-       where report_id = p_id and user_id = auth.uid()
-         and seniority = (select max(seniority) from public.report_stamps where report_id = p_id);
+    elsif exists (select 1 from public.report_stamps where report_id = p_id and user_id = auth.uid() and not is_admin) then
+      -- 隨時可撤回自己的章（不影響其他層級的章）
+      delete from public.report_stamps where report_id = p_id and user_id = auth.uid() and not is_admin;
     elsif not v_st.has_stamps and v_st.complete and v_r.reviewed_by = auth.uid() then
       null; -- 舊版已查閱的週報，由原查閱人撤回
     else
-      raise exception '只能撤回自己的核閱，而且上一層級還沒有核閱。';
+      raise exception '您還沒有核閱這份週報，沒有可撤回的核閱。';
     end if;
     update public.reports
        set reviewed_by = null, reviewer_name = '', reviewed_at = null,
