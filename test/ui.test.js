@@ -103,9 +103,9 @@ function reviewChain(author) {
 function reviewState(rid) {
   const r = db.reports.find((x) => x.id === rid);
   const stamps = db.report_stamps.filter((x) => x.report_id === rid).sort((a, b) => a.seniority - b.seniority);
-  const top = Math.max(-Infinity, ...stamps.filter((x) => !x.is_admin).map((x) => x.seniority));
+  // 尚未核閱的層級（各層級可隨時核閱）
   const pending = r.reviewed_at || r.status !== 'submitted' ? [] : reviewChain(r.user_id)
-    .filter((c) => !stamps.some((x) => x.rank_id === c.id) && c.seniority > top);
+    .filter((c) => !stamps.some((x) => x.rank_id === c.id));
   const levels = [
     ...stamps.map((x) => ({ seniority: x.seniority, j: { rank_name: x.rank_name, stamped: true, admin: Boolean(x.is_admin), user_name: x.user_name, created_at: x.created_at, comment: x.comment } })),
     ...pending.map((c) => ({ seniority: c.seniority, j: { rank_name: c.name, stamped: false } })),
@@ -121,8 +121,9 @@ function reviewStatesFor(ids, uid) {
       const st = reviewState(r.id);
       return {
         report_id: r.id, complete: st.complete, levels: st.levels, next_rank_name: st.next ? st.next.name : null,
-        can_stamp: !st.complete && r.status === 'submitted' && Boolean(st.next) && st.next.id === me.rank_id && userCanView(uid, r.user_id) && !st.stamps.some((x) => x.user_id === uid),
-        can_withdraw: !isAdminUser(uid) && ((st.stamps.length && st.top.user_id === uid) || (!st.stamps.length && st.complete && r.reviewed_by === uid)),
+        can_stamp: !st.complete && r.status === 'submitted' && reviewChain(r.user_id).some((c) => c.id === me.rank_id)
+          && !st.stamps.some((x) => x.rank_id === me.rank_id) && userCanView(uid, r.user_id) && !st.stamps.some((x) => x.user_id === uid),
+        can_withdraw: !isAdminUser(uid) && (st.stamps.some((x) => x.user_id === uid && !x.is_admin) || (!st.stamps.length && st.complete && r.reviewed_by === uid)),
         is_admin: isAdminUser(uid),
       };
     });
@@ -226,7 +227,8 @@ function rpc(fn, args, uid) {
       const comment = (args.p_comment || '').trim();
       if (args.p_action === 'review') {
         if (st.complete) throw new RpcError('這份週報已完成核閱。');
-        if (!admin && (!st.next || st.next.id !== me.rank_id)) throw new RpcError(st.next ? `目前輪到「${st.next.name}」核閱，請等前一層級完成後再核閱。` : '這份週報沒有其他可核閱的層級，請由系統管理員代為完成核閱。');
+        if (!admin && !reviewChain(r.user_id).some((c) => c.id === me.rank_id)) throw new RpcError('您的職級不是這份週報的核閱層級。');
+        if (!admin && st.stamps.some((x) => x.rank_id === me.rank_id)) throw new RpcError('您的職級已有人核閱過這份週報。');
         if (!admin && st.stamps.some((x) => x.user_id === uid)) throw new RpcError('您已核閱過這份週報（每人只能核閱一個層級）。');
         const rank = admin ? null : rankOf(me.rank_id);
         db.report_stamps.push({ report_id: r.id, rank_id: rank ? rank.id : null, is_admin: admin, rank_name: rank ? rank.name : '系統管理員', seniority: rank ? rank.seniority : 1e6, user_id: uid, user_name: me.name, comment, created_at: now });
@@ -234,8 +236,8 @@ function rpc(fn, args, uid) {
         if (admin || !reviewState(r.id).next) Object.assign(r, { reviewed_at: now, reviewed_by: uid, reviewer_name: me.name });
       } else if (args.p_action === 'unreview') {
         if (admin) db.report_stamps = db.report_stamps.filter((x) => x.report_id !== r.id);
-        else if (st.top && st.top.user_id === uid) db.report_stamps = db.report_stamps.filter((x) => x !== st.top);
-        else throw new RpcError('只能撤回自己的核閱，而且上一層級還沒有核閱。');
+        else if (st.stamps.some((x) => x.user_id === uid && !x.is_admin)) db.report_stamps = db.report_stamps.filter((x) => !(x.report_id === r.id && x.user_id === uid));
+        else throw new RpcError('您還沒有核閱這份週報，沒有可撤回的核閱。');
         Object.assign(r, { reviewed_at: null, reviewed_by: null, reviewer_name: '' });
       } else if (args.p_action === 'comment') {
         const mine = st.stamps.find((x) => x.user_id === uid);
@@ -1041,7 +1043,7 @@ test('週會紀錄：一般人員也能新增紀錄（自己擔任記錄人）�
   }
 });
 
-test('逐級核閱：副理 → 經理依序蓋章，作者在核閱後不能編輯', async () => {
+test('多層級核閱：經理不必等副理，各自隨時核閱；作者在核閱後不能編輯', async () => {
   // 北區加一位副理；陳小明新的一週週報
   const deputy = '00000000-0000-4000-8000-0000000000de';
   db.profiles.push({ id: deputy, username: 'deputy', name: '李副理', role: 'user', rank_id: 3, department_id: 1, active: true, must_change_password: false, created_at: '2026-01-01T00:00:00Z' });
@@ -1052,28 +1054,22 @@ test('逐級核閱：副理 → 經理依序蓋章，作者在核閱後不能編
     updated_at: new Date().toISOString(), reviewed_at: null, reviewed_by: null, reviewer_name: '', review_comment: '' });
   const levelsText = (page) => page.$$eval('.signoff-levels li', (li) => li.map((x) => x.textContent.replace(/\s+/g, '')));
 
-  // 經理：還沒輪到（等副理）
+  // 經理：不必等副理，直接核閱
   const boss = await login('boss');
   await boss.waitForSelector('.stats');
   await boss.goto(base + `#/reports/${rid}`);
-  await boss.waitForSelector('.signoff');
+  await boss.waitForSelector('[data-review]');
   assert.deepStrictEqual(await levelsText(boss), ['副理待核閱', '經理待核閱']);
-  assert.strictEqual(await boss.$('[data-review]'), null, '還沒輪到經理');
-  assert.match(await boss.textContent('.review-box'), /目前輪到：副理/);
-
-  // 副理核閱
-  const dep = await login('deputy');
-  await dep.waitForSelector('.stats');
-  await dep.goto(base + `#/reports/${rid}`);
-  await dep.waitForSelector('[data-review]');
-  await dep.fill('textarea[name=comment]', '請補充報價');
-  await dep.click('button[value=review]');
-  await dep.waitForSelector('.alert-success');
-  const after = await levelsText(dep);
-  assert.match(after[0], /^副理.*李副理$/);
-  assert.strictEqual(after[1], '經理待核閱');
-  assert.ok(await dep.$('button[value=unreview]'), '副理可撤回自己的核閱');
-  assert.match(await dep.textContent('.stamp-comments'), /副理 李副理：請補充報價/);
+  assert.match(await boss.textContent('.review-box'), /尚待核閱：副理、經理/);
+  await boss.fill('textarea[name=comment]', '請補充報價');
+  await boss.click('button[value=review]');
+  await boss.waitForSelector('.alert-success');
+  const after = await levelsText(boss);
+  assert.strictEqual(after[0], '副理待核閱');
+  assert.match(after[1], /^經理.*王經理$/);
+  assert.ok(await boss.$('button[value=unreview]'), '經理可撤回自己的核閱');
+  assert.match(await boss.textContent('.stamp-comments'), /經理 王經理：請補充報價/);
+  assert.match(await boss.textContent('.review-box'), /尚待核閱：副理/);
 
   // 作者：核閱中，不能再編輯
   const amy = await login('amy');
@@ -1084,31 +1080,38 @@ test('逐級核閱：副理 → 經理依序蓋章，作者在核閱後不能編
   assert.strictEqual(await amy.$('a[href$="/edit"]'), null);
   await amy.goto(base + '#/reports');
   await amy.waitForSelector('table');
-  assert.match(await amy.textContent('table'), /核閱中\s*1\/2[\s\S]*輪到 經理/);
+  assert.match(await amy.textContent('table'), /核閱中\s*1\/2[\s\S]*待 副理/);
 
-  // 經理核閱 → 完成
-  await boss.goto(base + '#/review?week=all&status=mine');
-  await boss.waitForSelector(`a.btn-sm[href^="#/reports/${rid}"]`);
-  await boss.click(`a.btn-sm[href^="#/reports/${rid}"]`);
-  await boss.waitForSelector('[data-review] button.btn-primary');
-  await boss.click('[data-review] button.btn-primary');
-  await boss.waitForSelector('.review-box.is-reviewed');
-  const done = await levelsText(boss);
-  assert.strictEqual(done.length, 2);
-  assert.match(done[1], /^經理.*王經理$/);
-  await shot(boss, 'd-signoff');
-
-  // 副理：上一層已核閱，不能再撤回
-  await dep.goto(base + `#/reports/${rid}?back=/review`);
+  // 副理之後才核閱 → 全部完成
+  const dep = await login('deputy');
+  await dep.waitForSelector('.stats');
+  await dep.goto(base + '#/review?week=all&status=mine');
+  await dep.waitForSelector(`a.btn-sm[href^="#/reports/${rid}"]`);
+  await dep.click(`a.btn-sm[href^="#/reports/${rid}"]`);
+  await dep.waitForSelector('[data-review] button.btn-primary');
+  await dep.click('[data-review] button.btn-primary');
   await dep.waitForSelector('.review-box.is-reviewed');
-  assert.strictEqual(await dep.$('button[value=unreview]'), null);
+  const done = await levelsText(dep);
+  assert.strictEqual(done.length, 2);
+  assert.match(done[0], /^副理.*李副理$/);
+  assert.match(done[1], /^經理.*王經理$/);
+  await shot(dep, 'd-signoff');
+
+  // 經理：完成後仍可撤回自己的章（副理的章保留）
+  await boss.goto(base + `#/reports/${rid}?back=/review`);
+  await boss.waitForSelector('.review-box.is-reviewed');
+  await boss.click('button[value=unreview]'); // 登入時已設定自動確認
+  await boss.waitForSelector('.alert-success');
+  const withdrawn = await levelsText(boss);
+  assert.match(withdrawn[0], /^副理.*李副理$/);
+  assert.strictEqual(withdrawn[1], '經理待核閱');
 
   // 系統管理員：撤回全部核閱
   const adm = await login('admin');
   await adm.waitForSelector('.stats');
   await adm.goto(base + `#/reports/${rid}`);
   await adm.waitForSelector('[data-review]');
-  await adm.click('button[value=unreview]'); // 登入時已設定自動確認
+  await adm.click('button[value=unreview]');
   await adm.waitForSelector('.alert-success');
   assert.deepStrictEqual(await levelsText(adm), ['副理待核閱', '經理待核閱']);
   for (const p of [boss, dep, amy, adm]) await p.context().close();

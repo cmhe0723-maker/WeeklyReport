@@ -481,7 +481,7 @@ test('職級：只看得到同部門（含額外部門）職級較低的人員',
   await assert.rejects(as(admin, "select public.admin_move_rank((select id from ranks where name = '協理'), true)"), /已經是最高職級/);
 });
 
-test('逐級核閱：由低到高依序蓋章，全部完成才算已查閱', async () => {
+test('多層級核閱：各層級可隨時核閱（不必依序），全部完成才算已查閱', async () => {
   const id = async (u) => (await sys('select id from profiles where username = $1', [u]))[0].id;
   const [A, B1, B2, C, D, E] = await Promise.all(['r_vp', 'r_mgr1', 'r_mgr2', 'r_dep', 'r_staff', 'r_ext'].map(id));
   const rid = await save(D, null, '2027-01-04', '專員的週報', true);
@@ -490,38 +490,44 @@ test('逐級核閱：由低到高依序蓋章，全部完成才算已查閱', as
   const levels = async (uid = admin) => (await state(uid)).levels.map((l) => `${l.rank_name}:${l.stamped ? l.user_name : '待核閱'}`);
 
   assert.deepStrictEqual(await levels(), ['副理:待核閱', '經理:待核閱', '協理:待核閱']);
-  assert.strictEqual((await state(C)).can_stamp, true);
-  assert.strictEqual((await state(B1)).can_stamp, false);
-  await assert.rejects(review(B1), /目前輪到「副理」核閱/);
+  // 各層級一開始就都可以核閱
+  for (const u of [C, B1, B2, A]) assert.strictEqual((await state(u)).can_stamp, true);
+  assert.strictEqual(await state(E), undefined, '別部門的人看不到也不能核閱');
+  await assert.rejects(review(E), /沒有權限查閱/);
 
-  await review(C, 'review', '內容清楚');
+  // 先由協理、經理核閱（不必等副理）
+  await review(A, 'review', '同意');
   await assert.rejects(save(D, rid, null, '想再改', true), /已有主管核閱/);
   await review(B1);
-  await assert.rejects(review(B2), /目前輪到「協理」核閱/, '同層級已有人核閱');
-  await assert.rejects(review(C, 'unreview'), /只能撤回自己的核閱/, '上一層級已核閱');
-  assert.strictEqual((await sys('select reviewed_at from reports where id = $1', [rid]))[0].reviewed_at, null);
+  assert.strictEqual((await state(B2)).can_stamp, false);
+  await assert.rejects(review(B2), /已有人核閱過/, '同層級已有人核閱');
+  assert.deepStrictEqual(await levels(), ['副理:待核閱', '經理:經理甲', '協理:協理甲']);
+  assert.strictEqual((await sys('select reviewed_at from reports where id = $1', [rid]))[0].reviewed_at, null, '還有副理未核閱');
 
-  await review(A, 'review', '同意');
-  const [done] = await sys('select reviewed_at is not null as ok, reviewer_name, review_comment from reports where id = $1', [rid]);
-  assert.deepStrictEqual(done, { ok: true, reviewer_name: '協理甲', review_comment: '同意' });
+  // 最後一個層級（副理）核閱 → 完成
+  await review(C, 'review', '內容清楚');
+  const [done] = await sys('select reviewed_at is not null as ok, reviewer_name from reports where id = $1', [rid]);
+  assert.deepStrictEqual(done, { ok: true, reviewer_name: '副理甲' });
   assert.deepStrictEqual(await levels(), ['副理:副理甲', '經理:經理甲', '協理:協理甲']);
   assert.strictEqual((await state(D)).complete, true, '作者也看得到核閱結果');
   await assert.rejects(review(A), /已完成核閱/);
 
-  // 撤回：最高層級撤回後回到未完成，換下一層可撤回
-  assert.strictEqual((await state(A)).can_withdraw, true);
-  assert.strictEqual((await state(B1)).can_withdraw, false);
-  await review(A, 'unreview');
+  // 撤回：每個人隨時可撤回自己的章（不論其他層級是否已核閱）
+  for (const u of [A, B1, C]) assert.strictEqual((await state(u)).can_withdraw, true);
+  assert.strictEqual((await state(B2)).can_withdraw, false);
+  await assert.rejects(review(B2, 'unreview'), /沒有可撤回的核閱/);
+  await review(B1, 'unreview');
   assert.strictEqual((await sys('select reviewed_at from reports where id = $1', [rid]))[0].reviewed_at, null);
-  assert.deepStrictEqual(await levels(), ['副理:副理甲', '經理:經理甲', '協理:待核閱']);
-  assert.strictEqual((await state(B1)).can_withdraw, true);
+  assert.deepStrictEqual(await levels(), ['副理:副理甲', '經理:待核閱', '協理:協理甲']);
+  assert.strictEqual((await state(B2)).can_stamp, true, '撤回後同層級其他人可核閱');
   // 系統管理員撤回全部 → 作者可再修改
   await review(admin, 'unreview');
   assert.deepStrictEqual(await levels(), ['副理:待核閱', '經理:待核閱', '協理:待核閱']);
   await save(D, rid, null, '修改後再提交', true);
 
-  // 批次核閱只處理輪到自己的
-  assert.strictEqual(await as(B1, 'select public.review_reports($1) as n', [[rid]]).then((r) => r[0].n), 0);
+  // 批次核閱：各層級都可處理（不必依序）
+  assert.strictEqual(await as(B1, 'select public.review_reports($1) as n', [[rid]]).then((r) => r[0].n), 1);
+  assert.strictEqual(await as(B2, 'select public.review_reports($1) as n', [[rid]]).then((r) => r[0].n), 0, '同層級已核閱');
   assert.strictEqual(await as(C, 'select public.review_reports($1) as n', [[rid]]).then((r) => r[0].n), 1);
 
   // 某層級無在職人員時自動略過：停用副理 → 剩經理、協理
@@ -606,9 +612,10 @@ test('逐級核閱：人員與職級異動、刪除職級、每人只能核閱�
   assert.deepStrictEqual(await levels(rid), ['臨時職:臨時丙', '副理:副理丙', '經理:待核閱', '協理:待核閱']);
   assert.strictEqual((await state(M, rid)).can_stamp, true);
 
-  // 待我核閱：輪到經理；系統管理員只有需要代為完成的週報，批次核閱也不會跳過層級
+  // 待我核閱：尚未核閱的經理、協理都有；系統管理員只有需要代為完成的週報，批次核閱也不會跳過層級
   assert.ok((await queue(M)).includes(Number(rid)));
-  assert.ok(!(await queue(V)).includes(Number(rid)));
+  assert.ok((await queue(V)).includes(Number(rid)), '協理不必等經理');
+  assert.ok(!(await queue(G)).includes(Number(rid)), '已核閱的人不在待我核閱');
   assert.ok(!(await queue(admin)).includes(Number(rid)));
   assert.strictEqual(await as(admin, 'select public.review_reports($1) as n', [[rid]]).then((r) => r[0].n), 0);
   assert.strictEqual((await sys('select count(*)::int as n from report_stamps where report_id = $1', [rid]))[0].n, 2);
@@ -676,7 +683,7 @@ test('指定核閱層級：系統管理員設定某人週報由哪些職級核�
   assert.strictEqual((await as(S, 'select * from public.review_levels')).length, 2, '本人看得到自己的設定');
   const rid = await save(S, null, '2027-03-01', '指定層級', true);
   assert.deepStrictEqual(await levels(rid), ['經理:待核閱', '協理:待核閱']);
-  await assert.rejects(review(G, rid), /目前輪到「經理」核閱/);
+  await assert.rejects(review(G, rid), /不是這份週報的核閱層級/);
   assert.strictEqual((await as(G, 'select id from public.reports where id = $1', [rid])).length, 1, '副理仍看得到週報');
   await review(M, rid);
   await review(V, rid);

@@ -156,6 +156,8 @@
     }
     return map;
   }
+  // 尚未核閱的層級名稱，例：「副理、經理」
+  const pendingNames = (st) => (st && st.levels ? st.levels.filter((l) => !l.stamped).map((l) => l.rank_name).join('、') : '');
   // 核閱進度文字，例：核閱中（1/3）
   function progressText(st) {
     if (!st) return '';
@@ -193,10 +195,10 @@
       return `<p><strong>✔ 已完成核閱</strong></p>
         <p class="small">最後核閱：${esc(report.reviewer_name || '—')}<br>完成時間：${fmtDateTime(report.reviewed_at)}</p>${comment}`;
     }
-    const next = st && st.next_rank_name;
+    const waiting = pendingNames(st);
     const progress = st && st.levels.length ? `（${progressText(st)}）` : '';
     return `<p class="warn-text">⏳ 核閱中${progress}</p>
-      <p class="small">${next ? `目前輪到：${esc(next)}` : '沒有其他可核閱的層級，請由系統管理員代為完成核閱。'}</p>${comment}`;
+      <p class="small">${waiting ? `尚待核閱：${esc(waiting)}（各層級可隨時核閱）` : '沒有其他可核閱的層級，請由系統管理員代為完成核閱。'}</p>${comment}`;
   }
   const PRINT_TIP = '在列印視窗的「目的地」選擇「另存為 PDF」，即可輸出 PDF 檔。';
   function printButton(label) {
@@ -383,7 +385,7 @@
   function safeBack(v) {
     return typeof v === 'string' && /^\/(review|stats|print|customers)(\?|$)/.test(v) ? v : null;
   }
-  // 他人週報在查閱名單上的狀態：mine＝輪到我核閱、progress＝核閱中、reviewed＝已查閱
+  // 他人週報在查閱名單上的狀態：mine＝待我核閱、progress＝核閱中、reviewed＝已查閱
   function reviewRowState(r, st) {
     const base = reportState(r);
     if (base !== 'pending') return base;
@@ -613,7 +615,7 @@
               <td><a href="#/reports/${r.id}">${weekLabel(r.week_start)}</a></td>
               <td class="nowrap">${stateHtml(r)}</td>
               <td class="nowrap">${fmtDateTime(r.submitted_at) || '—'}</td>
-              <td>${r.reviewed_at ? `${esc(r.reviewer_name || '—')} <span class="muted small">${fmtDateTime(r.reviewed_at)}</span>` : states.get(r.id) && states.get(r.id).next_rank_name ? `<span class="muted small">輪到 ${esc(states.get(r.id).next_rank_name)}</span>` : '<span class="muted">—</span>'}${r.review_comment ? `<div class="small comment-preview">💬 ${esc(r.review_comment)}</div>` : ''}</td>
+              <td>${r.reviewed_at ? `${esc(r.reviewer_name || '—')} <span class="muted small">${fmtDateTime(r.reviewed_at)}</span>` : pendingNames(states.get(r.id)) ? `<span class="muted small">待 ${esc(pendingNames(states.get(r.id)))}</span>` : '<span class="muted">—</span>'}${r.review_comment ? `<div class="small comment-preview">💬 ${esc(r.review_comment)}</div>` : ''}</td>
               <td class="nowrap right">${editable(r) ? `<a href="#/reports/${r.id}/edit">編輯</a>` : ''}</td>
             </tr>`).join('')}
           </tbody>
@@ -858,7 +860,7 @@
     const author = report.author || {};
     const st = report.status === 'submitted' ? (await reviewStates([report.id])).get(report.id) : null;
     const back = safeBack(query.get('back')) || (isOwner ? '/reports' : '/review');
-    // 作者自己看：已有章就是「核閱中」；他人看：是否輪到自己
+    // 作者自己看：已有章就是「核閱中」；他人看：是否待自己核閱
     const state = isOwner
       ? (reportState(report) === 'pending' && st && st.levels.some((l) => l.stamped) ? 'progress' : reportState(report))
       : reviewRowState(report, st);
@@ -1038,7 +1040,7 @@
               <td class="nowrap">${badge(r.state)}${r.st && !r.st.complete && r.st.levels.length ? ` <span class="muted small">${progressText(r.st)}</span>` : ''}</td>
               <td class="summary">${visible ? esc(sum.slice(0, 60)) + (sum.length > 60 ? '…' : '') : '<span class="muted">—</span>'}</td>
               <td class="nowrap small">${r.reviewed_at ? `${esc(r.reviewer_name || '—')}<br><span class="muted">${fmtDateTime(r.reviewed_at)}</span>`
-                : r.st && r.st.next_rank_name ? `<span class="muted">輪到 ${esc(r.st.next_rank_name)}</span>` : '<span class="muted">—</span>'}</td>
+                : pendingNames(r.st) ? `<span class="muted">待 ${esc(pendingNames(r.st))}</span>` : '<span class="muted">—</span>'}</td>
               <td class="nowrap right">${visible ? `<a class="btn btn-sm" href="#/reports/${r.id}${qs({ back: backUrl })}">查看</a>` : ''}</td>
             </tr>`;
           }).join('')}</tbody>
@@ -1058,7 +1060,7 @@
       const ids = fd.getAll('ids').map(Number);
       if (!ids.length) throw new Error('請先勾選要核閱的週報。');
       const n = must(await sb.rpc('review_reports', { p_ids: ids }));
-      setFlash(n ? 'success' : 'warning', n ? `已核閱 ${n} 份週報。` : '沒有輪到您核閱的週報。');
+      setFlash(n ? 'success' : 'warning', n ? `已核閱 ${n} 份週報。` : '沒有需要您核閱的週報。');
       go(backUrl);
     });
   }
@@ -1519,8 +1521,8 @@
         <strong>權限說明</strong>
         <ul>
           <li><b>職級</b>：可查閱同部門（含額外可查閱部門）中職級比自己低的人員與週報；同職級、較高職級看不到。職級名稱與高低在「<a href="#/admin/ranks">職級</a>」設定。</li>
-          <li><b>逐級核閱</b>：週報由低到高、每一個職級各核閱一次（同職級任一人即可），全部完成才算「已查閱」。</li>
-          <li><b>核閱層級</b>：預設由所有能查閱該人員的職級逐級核閱；可在編輯人員時改為只由指定的職級核閱（例如專員只需經理、協理核閱）。</li>
+          <li><b>多層級核閱</b>：週報由每一個核閱層級各核閱一次（同職級任一人即可），各層級可隨時核閱、不必等前一層級，全部完成才算「已查閱」。</li>
+          <li><b>核閱層級</b>：預設由所有能查閱該人員的職級核閱；可在編輯人員時改為只由指定的職級核閱（例如專員只需經理、協理核閱）。</li>
           <li><b>主管權限</b>（在「職級」勾選）：可管理所屬及額外可查閱部門的客戶名錄、週會紀錄。</li>
           <li><b>系統管理員</b>：可查閱所有週報、代為完成核閱，並管理部門、職級、人員帳號與權限。</li>
         </ul>
@@ -1562,8 +1564,8 @@
         </fieldset>
         <fieldset class="managed" data-user-only>
           <legend>週報核閱層級</legend>
-          <label class="check-label" style="flex-basis:100%"><input type="radio" name="level_mode" value="default" ${user.levels.length ? '' : 'checked'}> 預設：所有能查閱他的職級，由低到高逐級核閱</label>
-          <label class="check-label" style="flex-basis:100%"><input type="radio" name="level_mode" value="custom" ${user.levels.length ? 'checked' : ''}> 指定：只由勾選的職級，由低到高逐級核閱</label>
+          <label class="check-label" style="flex-basis:100%"><input type="radio" name="level_mode" value="default" ${user.levels.length ? '' : 'checked'}> 預設：所有能查閱他的職級都要核閱</label>
+          <label class="check-label" style="flex-basis:100%"><input type="radio" name="level_mode" value="custom" ${user.levels.length ? 'checked' : ''}> 指定：只由勾選的職級核閱</label>
           <div data-levels style="display:flex;flex-wrap:wrap;gap:.5rem 1.4rem;flex-basis:100%;padding-left:1.6rem"></div>
           <p class="hint" style="flex-basis:100%;margin:0">只能選比他職級高的職級；勾選的職級若沒有在職人員可查閱他，會自動略過。</p>
         </fieldset>
@@ -1627,7 +1629,7 @@
     const count = (id) => people.filter((p) => p.rank_id === id).length;
     layout(`
       <div class="page-head">
-        <div><h1>職級</h1><div class="muted">由高到低排列。高職級可查閱同部門（含額外可查閱部門）職級較低的人員，週報由低到高逐級核閱。</div></div>
+        <div><h1>職級</h1><div class="muted">由高到低排列。高職級可查閱同部門（含額外可查閱部門）職級較低的人員，週報由各核閱層級各核閱一次（可隨時核閱，不必依序）。</div></div>
       </div>
       <section class="card"><div class="table-wrap"><table>
         <thead><tr><th>高低</th><th>職級名稱</th><th>主管權限</th><th class="num">人數</th><th></th></tr></thead>
